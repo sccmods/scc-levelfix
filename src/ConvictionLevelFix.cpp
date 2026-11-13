@@ -6,9 +6,11 @@
 //   Silence  the actor's ambient sound (AmbientPlaySound / AmbientStopSound) is cleared and stopped:
 //            Mafia Club section 5's mattresses play the story mode's women (moans, coughs) though the
 //            women only exist in co-op story.
-//   Move     the actors are moved by an offset: Mafia Club section 4's Hunter spawner keeps its
-//            weapon templates (guns + a frag grenade) at floor height inside a wall instead of above
-//            the ceiling like every other spawner's.
+//   Move     the actors are moved by an offset: spawners whose weapon templates sit inside the map
+//            (Mafia Club section 4's frag grenade in a wall) get them moved out of sight.
+//   Disable  the actors are disabled the way the game disables actors of other modes.
+//   Block    AI access nodes are made not crossable (AccessNode::SetCrossable, as level scripts do):
+//            story doorways that are walls in Deniable Ops still let guards path through them.
 //
 // How the game works (see notes\level-fixes.md):
 //   AEchelonLevelInfo vtable 0x1000FB4 slot +0x554 (0x594270) applies the game mode: every actor's
@@ -19,6 +21,9 @@
 //   from the UProperty objects (offset at +0x44, checked against Location 0x94 / Rotation 0xA0).
 //   SetLocation is done like USEQJobSetLocation (0x8AC004); StopSound like USEQJobStopSound
 //   (0x8ACF7D): GetEngine()->[+0x48] audio, vfunc +0x74(actor, sound, fade, 0).
+//   Disable clears the mode's Availability bit (+0x140, bit per 0x7E07F6) so later mode passes keep
+//   the actor off, then runs the game's disable (0x4CC86B) if the actor is still enabled (+0xA8 & 2).
+//   Block calls AEAccessNode::SetCrossable(0) (0x86CB0E, used by USEQJobSetCrossable 0x85C7D8).
 // Co-op: both PCs run the whole simulation (lockstep). The fixes depend only on the map, the mode and
 // the INI (synced from the host), so both PCs apply the same ones at the same point of the load.
 // Every address is checked against its expected bytes first; on any mismatch nothing is patched.
@@ -51,10 +56,18 @@ constexpr DWORD FN_GetEngine = 0x00792C63;     // UGameEngine* __cdecl()
 constexpr DWORD FN_SetLocation = 0x007E1252;   // __thiscall(actor, const FVector*, int)
 constexpr DWORD FN_ActorMoved = 0x0084B330;    // __cdecl(actor)
 constexpr DWORD G_NetSession = 0x0142DFC4;     // != 0: networked lockstep session
+constexpr DWORD FN_ActorDisable = 0x004CC86B;  // __thiscall(actor, 0)
+constexpr DWORD FN_SetCrossable = 0x0086CB0E;  // __thiscall(accessNode, int)
+constexpr DWORD VT_AccessNode = 0x010DD6E4;    // AEAccessNode
 
 constexpr DWORD OBJ_Outer = 0x18;
 constexpr DWORD OBJ_Name = 0x20;
+constexpr DWORD OBJ_Class = 0x24;
+constexpr DWORD FIELD_Super = 0x28;            // UStruct super
 constexpr DWORD PROP_Offset = 0x44;
+constexpr DWORD ACTOR_Availability = 0x140;
+constexpr DWORD ACTOR_Flags = 0xA8;            // & 2: enabled
+constexpr DWORD NODE_Crossable = 0x3F8;        // & 1
 constexpr DWORD LI_GameInfo = 0x7FC;
 constexpr DWORD GI_Mode = 0x3FC;
 constexpr DWORD ACTOR_Location = 0x94;
@@ -87,7 +100,23 @@ const Sig kSigs[] = {
      "USEQJobSetLocation: SetLocation, vfunc +0xE0, moved, physics +0x29C vfunc +0xBC(1)"},
     {0x008ACF8C, "E8 D2 5C EE FF D9 46 40 8B 40 48 8B 10 6A 00 51 D9 1C 24 FF 76 3C 8B C8 FF 76 38 FF 52 74",
      "USEQJobStopSound: engine +0x48 audio, vfunc +0x74"},
+    {0x004CD13A,
+     "56 8B F1 E8 F3 55 0C 00 66 F7 80 0C 07 00 00 00 80 74 23 FF 74 24 08 8D 8E 40 01 00 00 E8 9A 36 31 00 85 C0 6A "
+     "00 8B CE 74 07 E8 BD FE FF FF EB 05 E8 FB F6 FF FF",
+     "actor mode check: Availability +0x140, enable / disable (0x4CC86B)"},
+    {0x007E07F6,
+     "0F B6 44 24 04 83 E8 00 74 36 48 74 2C 48 74 22 48 74 18 48 74 0E 48 74 05 33 C0 40 EB 27 8B 01 D1 E8 EB 1E 8B "
+     "01 C1 E8 05 EB 17 8B 01 C1 E8 02 EB 10 8B 01 C1 E8 04 EB 09 8B 01 C1 E8 03 EB 02 8B 01 83 E0 01",
+     "Availability bit per mode"},
+    {FN_ActorDisable, "55 8B EC 51 51 53 57 33 DB 8B F9 39 5F 30", "actor disable"},
+    {0x004CC8EE, "83 A7 A8 00 00 00 FD", "actor disable: clears +0xA8 bit 2"},
+    {FN_SetCrossable, "55 8B EC 83 EC 10 53 56 57 33 FF 39 7D 08 8B F1 74 12", "AccessNode SetCrossable"},
+    {0x0086CB35, "8B 86 F8 03 00 00 83 E0 01", "AccessNode m_bCrossable +0x3F8"},
+    {0x0085C7DB, "8B 4E 38 85 C9 74 0C 8B 46 3C 83 E0 01 50 E8 20 03 01 00", "USEQJobSetCrossable -> SetCrossable"},
 };
+
+// Availability bit of each game mode (0x7E07F6).
+constexpr int kAvailBit[6] = {0, 3, 4, 2, 5, 1};
 
 // ---------------------------------------------------------------------------------------------
 // Config
@@ -95,7 +124,8 @@ const Sig kSigs[] = {
 constexpr int kMaxNames = 32;
 constexpr int kMaxFixes = 64;
 
-enum Action { A_Silence, A_Move };
+enum Action { A_Silence, A_Move, A_Disable, A_Block, A_Count };
+const char* const kActionName[] = {"Silence", "Move", "Disable", "Block"};
 
 struct Fix {
     char map[48];
@@ -117,7 +147,8 @@ char g_ini[MAX_PATH];
 
 constexpr DWORD kDeniableOps = (1u << 1) | (1u << 3) | (1u << 4) | (1u << 5);
 
-// "Silence name name ..." / "Move dx dy dz name name ...", optional "@1,3,4,5" game modes.
+// "<action> [args] name name ...", optional "@1345" game modes:
+//   Silence / Disable / Block names, Move dx dy dz names.
 bool ParseFix(const char* map, char* line, Fix* f) {
     memset(f, 0, sizeof(*f));
     strncpy_s(f->map, map, _TRUNCATE);
@@ -126,14 +157,11 @@ bool ParseFix(const char* map, char* line, Fix* f) {
     char* tok = strtok_s(line, " \t,", &ctx);
     if (!tok) return false;
     int nums = 0;
-    if (!_stricmp(tok, "Silence")) {
-        f->action = A_Silence;
-    } else if (!_stricmp(tok, "Move")) {
-        f->action = A_Move;
-        nums = 3;
-    } else {
-        return false;
-    }
+    int a = 0;
+    while (a < A_Count && _stricmp(tok, kActionName[a])) ++a;
+    if (a == A_Count) return false;
+    f->action = static_cast<Action>(a);
+    if (f->action == A_Move) nums = 3;
     for (int i = 0; i < nums; ++i) {
         tok = strtok_s(nullptr, " \t,", &ctx);
         if (!tok) return false;
@@ -214,10 +242,23 @@ const char* NameOf(BYTE* obj, char* out, size_t n) {
 
 bool Networked() { return *reinterpret_cast<volatile DWORD*>(G_NetSession) != 0; }
 
+bool NameIs(BYTE* obj, const char* name) {
+    char buf[64];
+    return obj && !_stricmp(NameOf(obj, buf, sizeof(buf)), name);
+}
+
+bool IsA(BYTE* obj, const char* clsName) {
+    BYTE* cls = At<BYTE*>(obj, OBJ_Class);
+    for (int i = 0; cls && i < 32; ++i, cls = At<BYTE*>(cls, FIELD_Super))
+        if (NameIs(cls, clsName)) return true;
+    return false;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Property offsets
 // ---------------------------------------------------------------------------------------------
 int g_offPlay = -1, g_offStop = -1;
+int g_availOk = 0;  // 0 not checked, 1 Availability at +0x140, -1 not
 
 DWORD PropOffset(const char* path) {
     BYTE* p = Find(nullptr, path);
@@ -240,6 +281,15 @@ bool FindOffsets() {
     g_offStop = static_cast<int>(stop);
     Log("Actor.AmbientPlaySound +0x%X, AmbientStopSound +0x%X", g_offPlay, g_offStop);
     return true;
+}
+
+bool AvailabilityOk() {
+    if (!g_availOk) {
+        DWORD loc = PropOffset("Engine.Actor.Location"), av = PropOffset("Engine.Actor.Availability");
+        g_availOk = loc == ACTOR_Location && av == ACTOR_Availability ? 1 : -1;
+        if (g_availOk < 0) Log("Actor.Availability not at +0x140 (%lX); Disable off", av);
+    }
+    return g_availOk > 0;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -298,6 +348,34 @@ void DoSilence(BYTE* a, const char* name) {
     Log("  %s: ambient sound cleared%s", name, audio ? " and stopped" : "");
 }
 
+void DoDisable(BYTE* a, int mode, const char* name) {
+    if (!AvailabilityOk()) return;
+    if (!IsA(a, "Actor")) {
+        Log("  %s: not an actor", name);
+        return;
+    }
+    At<DWORD>(a, ACTOR_Availability) &= ~(1u << kAvailBit[mode]);
+    if (!(At<DWORD>(a, ACTOR_Flags) & 2)) {
+        Log("  %s: already disabled", name);
+        return;
+    }
+    reinterpret_cast<IntArgFn>(FN_ActorDisable)(a, nullptr, 0);
+    Log("  %s: disabled%s", name, At<DWORD>(a, ACTOR_Flags) & 2 ? " (still flagged enabled)" : "");
+}
+
+void DoBlock(BYTE* a, const char* name) {
+    if (*reinterpret_cast<DWORD*>(a) != VT_AccessNode) {
+        Log("  %s: not an access node", name);
+        return;
+    }
+    if (!(At<DWORD>(a, NODE_Crossable) & 1)) {
+        Log("  %s: already blocked", name);
+        return;
+    }
+    reinterpret_cast<IntArgFn>(FN_SetCrossable)(a, nullptr, 0);
+    Log("  %s: %s", name, At<DWORD>(a, NODE_Crossable) & 1 ? "still crossable" : "blocked");
+}
+
 void ApplyFixes(BYTE* li) {
     BYTE* gi = At<BYTE*>(li, LI_GameInfo);
     if (!gi) return;
@@ -313,7 +391,7 @@ void ApplyFixes(BYTE* li) {
     for (int i = 0; i < g_cfg.nFixes; ++i) {
         const Fix& f = g_fixes[i];
         if (_stricmp(f.map, map) || !(f.modes & (1u << mode))) continue;
-        Log(" %s", f.action == A_Silence ? "Silence" : "Move");
+        Log(" %s", kActionName[f.action]);
         for (int k = 0; k < f.n; ++k) {
             BYTE* a = Find(outer, f.names[k]);
             if (!a || At<BYTE*>(a, OBJ_Outer) != outer) {
@@ -321,8 +399,13 @@ void ApplyFixes(BYTE* li) {
                 continue;
             }
             __try {
-                if (f.action == A_Silence) DoSilence(a, f.names[k]);
-                else DoMove(a, f.d, f.names[k]);
+                switch (f.action) {
+                    case A_Silence: DoSilence(a, f.names[k]); break;
+                    case A_Move: DoMove(a, f.d, f.names[k]); break;
+                    case A_Disable: DoDisable(a, mode, f.names[k]); break;
+                    case A_Block: DoBlock(a, f.names[k]); break;
+                    default: break;
+                }
             } __except (EXCEPTION_EXECUTE_HANDLER) {
                 Log("  %s: exception, skipped", f.names[k]);
             }
