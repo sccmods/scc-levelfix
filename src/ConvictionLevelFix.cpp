@@ -163,8 +163,9 @@ char g_ini[MAX_PATH];
 
 constexpr DWORD kDeniableOps = (1u << 1) | (1u << 3) | (1u << 4) | (1u << 5);
 
-// "<action> [args] name name ...", optional "@1345" game modes:
-//   Silence / Disable / Block / Hide names, Move dx dy dz names.
+// "<action> [args] name name ...", optional "@1345" game modes anywhere after the action:
+//   Silence / Disable / Block / Hide names, Move dx dy dz names (the first three other tokens,
+//   which must be numbers).
 bool ParseFix(const char* map, char* line, Fix* f) {
     memset(f, 0, sizeof(*f));
     strncpy_s(f->map, map, _TRUNCATE);
@@ -172,17 +173,11 @@ bool ParseFix(const char* map, char* line, Fix* f) {
     char* ctx = nullptr;
     char* tok = strtok_s(line, " \t,", &ctx);
     if (!tok) return false;
-    int nums = 0;
     int a = 0;
     while (a < A_Count && _stricmp(tok, kActionName[a])) ++a;
     if (a == A_Count) return false;
     f->action = static_cast<Action>(a);
-    if (f->action == A_Move) nums = 3;
-    for (int i = 0; i < nums; ++i) {
-        tok = strtok_s(nullptr, " \t,", &ctx);
-        if (!tok) return false;
-        f->d[i] = static_cast<float>(atof(tok));
-    }
+    int nums = f->action == A_Move ? 3 : 0, got = 0;
     while ((tok = strtok_s(nullptr, " \t,", &ctx)) != nullptr) {
         if (tok[0] == '@') {
             f->modes = 0;
@@ -190,9 +185,15 @@ bool ParseFix(const char* map, char* line, Fix* f) {
                 if (*m >= '0' && *m <= '5') f->modes |= 1u << (*m - '0');
             continue;
         }
+        if (got < nums) {
+            char* end = nullptr;
+            f->d[got++] = static_cast<float>(strtod(tok, &end));
+            if (end == tok || *end) return false;  // not a number
+            continue;
+        }
         if (f->n < kMaxNames) strncpy_s(f->names[f->n++], tok, _TRUNCATE);
     }
-    return f->n > 0;
+    return got == nums && f->n > 0;
 }
 
 void LoadConfig() {
@@ -312,44 +313,58 @@ bool AvailabilityOk() {
 // ---------------------------------------------------------------------------------------------
 // Fixes
 // ---------------------------------------------------------------------------------------------
-// Actors this mod moved and where it put them: ApplyMode can run more than once for a level, and an
-// actor already where this mod put it is not moved again.
-constexpr int kMaxMoved = 256;
+// Where each moved actor / mesh started, by map and name. A move always puts it at start + offset, so
+// a second ApplyMode, a map reload that keeps the mesh, or a changed offset never stacks. The start
+// is taken again when the object is a new one or is no longer where this mod put it.
+constexpr int kMaxMoved = 512;
 struct Moved {
-    BYTE* actor;
+    char map[48];
+    char name[64];
+    bool mesh;
+    BYTE* obj;
+    float orig[3];
     float at[3];
 };
 Moved g_moved[kMaxMoved];
-int g_nMoved = 0;
+int g_nMoved = 0, g_nextMoved = 0;
 
-bool AlreadyMoved(BYTE* obj, const float* l) {
-    for (int i = 0; i < g_nMoved; ++i)
-        if (g_moved[i].actor == obj && !memcmp(g_moved[i].at, l, sizeof(g_moved[i].at))) return true;
-    return false;
-}
-
-void Remember(BYTE* obj, const float* l) {
-    static int s_next = 0;
-    Moved& m = g_moved[s_next];
-    s_next = (s_next + 1) % kMaxMoved;
+Moved& MoveRecord(const char* map, const char* name, bool mesh, BYTE* obj, const float* cur) {
+    for (int i = 0; i < g_nMoved; ++i) {
+        Moved& m = g_moved[i];
+        if (m.mesh != mesh || _stricmp(m.map, map) || _stricmp(m.name, name)) continue;
+        if (m.obj != obj || memcmp(m.at, cur, sizeof(m.at))) {
+            m.obj = obj;
+            memcpy(m.orig, cur, sizeof(m.orig));
+        }
+        return m;
+    }
+    Moved& m = g_moved[g_nextMoved];
+    g_nextMoved = (g_nextMoved + 1) % kMaxMoved;
     if (g_nMoved < kMaxMoved) ++g_nMoved;
-    m.actor = obj;
-    memcpy(m.at, l, sizeof(m.at));
+    strncpy_s(m.map, map, _TRUNCATE);
+    strncpy_s(m.name, name, _TRUNCATE);
+    m.mesh = mesh;
+    m.obj = obj;
+    memcpy(m.orig, cur, sizeof(m.orig));
+    memcpy(m.at, cur, sizeof(m.at));
+    return m;
 }
 
-void DoMove(BYTE* a, const float* d, const char* name) {
+void DoMove(BYTE* a, const float* d, const char* map, const char* name) {
     const float* l = reinterpret_cast<const float*>(a + ACTOR_Location);
-    if (AlreadyMoved(a, l)) {
-        Log("  %s: already moved", name);
+    Moved& m = MoveRecord(map, name, false, a, l);
+    float to[3] = {m.orig[0] + d[0], m.orig[1] + d[1], m.orig[2] + d[2]};
+    if (!memcmp(to, l, sizeof(to))) {
+        memcpy(m.at, l, sizeof(m.at));
+        Log("  %s: already in place", name);
         return;
     }
-    float to[3] = {l[0] + d[0], l[1] + d[1], l[2] + d[2]};
     float from[3] = {l[0], l[1], l[2]};
     reinterpret_cast<SetLocationFn>(FN_SetLocation)(a, nullptr, to, 0);
     VCall<VoidFn>(a, VSLOT_Moved)(a, nullptr);
     reinterpret_cast<ActorMovedFn>(FN_ActorMoved)(a);
     if (BYTE* phys = At<BYTE*>(a, ACTOR_Physics)) VCall<IntArgFn>(phys, VSLOT_PhysTeleport)(phys, nullptr, 1);
-    Remember(a, l);
+    memcpy(m.at, l, sizeof(m.at));  // where it ended up
     Log("  %s: (%.0f %.0f %.0f) -> (%.0f %.0f %.0f)", name, from[0], from[1], from[2], l[0], l[1], l[2]);
 }
 
@@ -444,20 +459,23 @@ void HideNode(BYTE* node, const char* name) {
     Log("  %s: mesh hidden", name);
 }
 
-void MoveNode(BYTE* node, const float* d, const char* name) {
+void MoveNode(BYTE* node, const float* d, const char* map, const char* name) {
     float* l = reinterpret_cast<float*>(node + GN_Origin);
     if (!At<BYTE*>(node, GN_Grid)) {
         Log("  %s: mesh hidden, not moved", name);
         return;
     }
-    if (AlreadyMoved(node, l)) {
-        Log("  %s: mesh already moved", name);
+    Moved& m = MoveRecord(map, name, true, node, l);
+    float to[3] = {m.orig[0] + d[0], m.orig[1] + d[1], m.orig[2] + d[2]};
+    if (!memcmp(to, l, sizeof(to))) {
+        memcpy(m.at, l, sizeof(m.at));
+        Log("  %s: mesh already in place", name);
         return;
     }
     float from[3] = {l[0], l[1], l[2]};
-    for (int i = 0; i < 3; ++i) l[i] += d[i];
+    memcpy(l, to, sizeof(to));
     g_forceRelocation(node, nullptr);
-    Remember(node, l);
+    memcpy(m.at, l, sizeof(m.at));
     Log("  %s: mesh (%.0f %.0f %.0f) -> (%.0f %.0f %.0f)", name, from[0], from[1], from[2], l[0], l[1], l[2]);
 }
 
@@ -529,12 +547,12 @@ void ApplyFixes(BYTE* li) {
                     BYTE* node = f.action == A_Hide || f.action == A_Move ? FindNode(map, name) : nullptr;
                     if (!node) Log("  %s: not found", name);
                     else if (f.action == A_Hide) HideNode(node, name);
-                    else MoveNode(node, f.d, name);
+                    else MoveNode(node, f.d, map, name);
                     continue;
                 }
                 switch (f.action) {
                     case A_Silence: DoSilence(a, name); break;
-                    case A_Move: DoMove(a, f.d, name); break;
+                    case A_Move: DoMove(a, f.d, map, name); break;
                     case A_Disable: DoDisable(a, mode, name); break;
                     case A_Block: DoBlock(a, name); break;
                     case A_Hide: DoHide(a, name); break;
