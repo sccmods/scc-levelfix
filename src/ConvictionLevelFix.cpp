@@ -1,16 +1,20 @@
 // ConvictionLevelFix - Ultimate ASI Loader plugin for Splinter Cell: Conviction (PC, Conviction_game.exe 1.04).
 //
-// Fixes level bugs in the Deniable Ops modes (Hunter, Last Stand, Face-Off, Infiltration). The fixes
-// are a per-map list in the INI ([<MapName>] sections), applied by actor name every time a map has
-// applied its game mode, so new fixes need no code:
+// Fixes level bugs, mostly in the Deniable Ops modes (Hunter, Last Stand, Face-Off, Infiltration). The
+// fixes are a per-map list in the INI ([<MapName>] sections), applied by actor name every time a map
+// has applied its game mode, so new fixes need no code:
 //   Silence  the actor's ambient sound (AmbientPlaySound / AmbientStopSound) is cleared and stopped:
 //            Mafia Club section 5's mattresses play the story mode's women (moans, coughs) though the
 //            women only exist in co-op story.
 //   Move     the actors are moved by an offset: spawners whose weapon templates sit inside the map
-//            (Mafia Club section 4's frag grenade in a wall) get them moved out of sight.
+//            (Mafia Club section 4's frag grenade in a wall) get them moved out of sight. A baked mesh
+//            is moved too (overlapping copies that z-fight are lifted apart).
 //   Disable  the actors are disabled the way the game disables actors of other modes.
 //   Block    AI access nodes are made not crossable (AccessNode::SetCrossable, as level scripts do):
 //            story doorways that are walls in Deniable Ops still let guards path through them.
+//   Hide     the actors are hidden like USEQJobSetHide does; a baked mesh is taken out of the
+//            renderer's grid: doubled meshes that z-fight, props left floating where what they sit on
+//            only exists in another mode.
 //
 // How the game works (see notes\level-fixes.md):
 //   AEchelonLevelInfo vtable 0x1000FB4 slot +0x554 (0x594270) applies the game mode: every actor's
@@ -24,6 +28,11 @@
 //   Disable clears the mode's Availability bit (+0x140, bit per 0x7E07F6) so later mode passes keep
 //   the actor off, then runs the game's disable (0x4CC86B) if the actor is still enabled (+0xA8 & 2).
 //   Block calls AEAccessNode::SetCrossable(0) (0x86CB0E, used by USEQJobSetCrossable 0x85C7D8).
+//   Hide calls USEQJobSetHide's per-actor step (0x8ABB05, (actor, 1)). Most static meshes are no
+//   actors at run time: they are baked into Lead3DEngine GeomNodes, found by name with the exported
+//   ResourceDB::GetGeomNode (key: CRC of "<package>.<actor>", null context matches on the CRC).
+//   A node is hidden with HGrid::RemoveNode (grid at node +0x44, cleared by the removal) and moved
+//   by its matrix translation (+0xA0) and GeomNode::ForceRelocation, which rebuilds its bounds.
 // Co-op: both PCs run the whole simulation (lockstep). The fixes depend only on the map, the mode and
 // the INI (synced from the host), so both PCs apply the same ones at the same point of the load.
 // Every address is checked against its expected bytes first; on any mismatch nothing is patched.
@@ -59,6 +68,7 @@ constexpr DWORD G_NetSession = 0x0142DFC4;     // != 0: networked lockstep sessi
 constexpr DWORD FN_ActorDisable = 0x004CC86B;  // __thiscall(actor, 0)
 constexpr DWORD FN_SetCrossable = 0x0086CB0E;  // __thiscall(accessNode, int)
 constexpr DWORD VT_AccessNode = 0x010DD6E4;    // AEAccessNode
+constexpr DWORD FN_SetHide = 0x008ABB05;       // __stdcall(actor, int hide), ecx unused
 
 constexpr DWORD OBJ_Outer = 0x18;
 constexpr DWORD OBJ_Name = 0x20;
@@ -113,6 +123,12 @@ const Sig kSigs[] = {
     {FN_SetCrossable, "55 8B EC 83 EC 10 53 56 57 33 FF 39 7D 08 8B F1 74 12", "AccessNode SetCrossable"},
     {0x0086CB35, "8B 86 F8 03 00 00 83 E0 01", "AccessNode m_bCrossable +0x3F8"},
     {0x0085C7DB, "8B 4E 38 85 C9 74 0C 8B 46 3C 83 E0 01 50 E8 20 03 01 00", "USEQJobSetCrossable -> SetCrossable"},
+    {FN_SetHide, "55 8B EC 56 8B 75 08 57 33 FF 39 3D 78 21 3A 01 75 7C", "SetHide step"},
+    {0x008ABB93,
+     "33 FF 39 7D 0C 74 28 F6 46 5C 20 74 16 F7 46 60 00 00 40 00 75 0D FF 75 0C 8B 06 8B CE FF 90 0C 01 00 00 8B 06 "
+     "8B CE FF 90 A8 02 00 00",
+     "SetHide: vfunc +0x2A8 hide"},
+    {0x008ABCB0, "51 50 8B CE E8 4C FE FF FF", "USEQJobSetHide -> SetHide step"},
 };
 
 // Availability bit of each game mode (0x7E07F6).
@@ -122,10 +138,10 @@ constexpr int kAvailBit[6] = {0, 3, 4, 2, 5, 1};
 // Config
 // ---------------------------------------------------------------------------------------------
 constexpr int kMaxNames = 32;
-constexpr int kMaxFixes = 64;
+constexpr int kMaxFixes = 128;
 
-enum Action { A_Silence, A_Move, A_Disable, A_Block, A_Count };
-const char* const kActionName[] = {"Silence", "Move", "Disable", "Block"};
+enum Action { A_Silence, A_Move, A_Disable, A_Block, A_Hide, A_Count };
+const char* const kActionName[] = {"Silence", "Move", "Disable", "Block", "Hide"};
 
 struct Fix {
     char map[48];
@@ -148,7 +164,7 @@ char g_ini[MAX_PATH];
 constexpr DWORD kDeniableOps = (1u << 1) | (1u << 3) | (1u << 4) | (1u << 5);
 
 // "<action> [args] name name ...", optional "@1345" game modes:
-//   Silence / Disable / Block names, Move dx dy dz names.
+//   Silence / Disable / Block / Hide names, Move dx dy dz names.
 bool ParseFix(const char* map, char* line, Fix* f) {
     memset(f, 0, sizeof(*f));
     strncpy_s(f->map, map, _TRUNCATE);
@@ -213,6 +229,7 @@ using ActorMovedFn = void(__cdecl*)(BYTE* actor);
 using VoidFn = void(__fastcall*)(BYTE* obj, void*);
 using IntArgFn = void(__fastcall*)(BYTE* obj, void*, int);
 using StopSoundFn = void(__fastcall*)(BYTE* audio, void*, BYTE* actor, BYTE* sound, float fade, int);
+using SetHideFn = void(__stdcall*)(BYTE* actor, int hide);
 
 ApplyModeFn g_origApplyMode = nullptr;
 
@@ -305,32 +322,143 @@ struct Moved {
 Moved g_moved[kMaxMoved];
 int g_nMoved = 0;
 
-bool AlreadyMoved(BYTE* a) {
-    const float* l = reinterpret_cast<const float*>(a + ACTOR_Location);
+bool AlreadyMoved(BYTE* obj, const float* l) {
     for (int i = 0; i < g_nMoved; ++i)
-        if (g_moved[i].actor == a && !memcmp(g_moved[i].at, l, sizeof(g_moved[i].at))) return true;
+        if (g_moved[i].actor == obj && !memcmp(g_moved[i].at, l, sizeof(g_moved[i].at))) return true;
     return false;
 }
 
+void Remember(BYTE* obj, const float* l) {
+    static int s_next = 0;
+    Moved& m = g_moved[s_next];
+    s_next = (s_next + 1) % kMaxMoved;
+    if (g_nMoved < kMaxMoved) ++g_nMoved;
+    m.actor = obj;
+    memcpy(m.at, l, sizeof(m.at));
+}
+
 void DoMove(BYTE* a, const float* d, const char* name) {
-    if (AlreadyMoved(a)) {
+    const float* l = reinterpret_cast<const float*>(a + ACTOR_Location);
+    if (AlreadyMoved(a, l)) {
         Log("  %s: already moved", name);
         return;
     }
-    const float* l = reinterpret_cast<const float*>(a + ACTOR_Location);
     float to[3] = {l[0] + d[0], l[1] + d[1], l[2] + d[2]};
     float from[3] = {l[0], l[1], l[2]};
     reinterpret_cast<SetLocationFn>(FN_SetLocation)(a, nullptr, to, 0);
     VCall<VoidFn>(a, VSLOT_Moved)(a, nullptr);
     reinterpret_cast<ActorMovedFn>(FN_ActorMoved)(a);
     if (BYTE* phys = At<BYTE*>(a, ACTOR_Physics)) VCall<IntArgFn>(phys, VSLOT_PhysTeleport)(phys, nullptr, 1);
-    static int s_next = 0;
-    Moved& m = g_moved[s_next];
-    s_next = (s_next + 1) % kMaxMoved;
-    if (g_nMoved < kMaxMoved) ++g_nMoved;
-    m.actor = a;
-    memcpy(m.at, l, sizeof(m.at));
+    Remember(a, l);
     Log("  %s: (%.0f %.0f %.0f) -> (%.0f %.0f %.0f)", name, from[0], from[1], from[2], l[0], l[1], l[2]);
+}
+
+void DoHide(BYTE* a, const char* name) {
+    if (!IsA(a, "Actor")) {
+        Log("  %s: not an actor", name);
+        return;
+    }
+    reinterpret_cast<SetHideFn>(FN_SetHide)(a, 1);
+    Log("  %s: hidden", name);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Baked meshes (Lead3DEngine GeomNodes)
+// ---------------------------------------------------------------------------------------------
+constexpr DWORD GN_Crc = 0x04;
+constexpr DWORD GN_Grid = 0x44;     // HGrid*, 0 once removed
+constexpr DWORD GN_Origin = 0xA0;   // world matrix translation
+
+struct NameCRC {
+    DWORD crc, debug;
+};
+using RdbGetFn = BYTE*(__cdecl*)();
+using GetGeomNodeFn = BYTE*(__fastcall*)(BYTE* db, void*, const NameCRC* key, void* ctx);
+using RemoveNodeFn = void(__fastcall*)(BYTE* grid, void*, BYTE* node);
+using NodeVoidFn = void(__fastcall*)(BYTE* node, void*);
+
+RdbGetFn g_rdbGet = nullptr;
+GetGeomNodeFn g_getGeomNode = nullptr;
+RemoveNodeFn g_removeNode = nullptr;
+NodeVoidFn g_forceRelocation = nullptr;
+DWORD g_vtGeomNode = 0;
+
+// The engine's name hash: CRC-32 (0x04C11DB7, MSB first, no reflection) of the lower-case name.
+DWORD NameCrc(const char* s) {
+    DWORD v = 0;
+    for (; *s; ++s) {
+        BYTE c = static_cast<BYTE>(*s);
+        if (c >= 'A' && c <= 'Z') c = static_cast<BYTE>(c + 32);
+        v ^= static_cast<DWORD>(c) << 24;
+        for (int i = 0; i < 8; ++i) v = (v << 1) ^ ((v & 0x80000000u) ? 0x04C11DB7u : 0);
+    }
+    return ~v;
+}
+
+void FindEngine() {
+    HMODULE eng = GetModuleHandleA("Lead3DEngine.dll");
+    if (!eng) {
+        Log("Lead3DEngine.dll not loaded; baked meshes off");
+        return;
+    }
+    auto rdbGet = reinterpret_cast<RdbGetFn>(GetProcAddress(eng, "?Get@ResourceDB@l3d@@SAPAV12@XZ"));
+    auto getNode = reinterpret_cast<GetGeomNodeFn>(
+        GetProcAddress(eng, "?GetGeomNode@ResourceDB@l3d@@QAEPAUGeomNode@2@ABUNameCRC@2@PAX@Z"));
+    auto remove = reinterpret_cast<RemoveNodeFn>(GetProcAddress(eng, "?RemoveNode@HGrid@l3d@@QAEXPAUGeomNode@2@@Z"));
+    auto reloc = reinterpret_cast<NodeVoidFn>(GetProcAddress(eng, "?ForceRelocation@GeomNode@l3d@@QAEXXZ"));
+    // ~GeomNode starts by restoring the vtable: push esi; mov esi, ecx; mov ecx, [esi+150]; test; push edi;
+    // mov [esi], vtable.
+    const BYTE* dtor = reinterpret_cast<const BYTE*>(GetProcAddress(eng, "??1GeomNode@l3d@@QAE@XZ"));
+    static const BYTE kDtor[] = {0x56, 0x8B, 0xF1, 0x8B, 0x8E, 0x50, 0x01, 0x00, 0x00, 0x85, 0xC9, 0x57, 0xC7, 0x06};
+    if (!rdbGet || !getNode || !remove || !reloc || !dtor || memcmp(dtor, kDtor, sizeof(kDtor))) {
+        Log("Lead3DEngine exports not as expected; baked meshes off");
+        return;
+    }
+    g_vtGeomNode = *reinterpret_cast<const DWORD*>(dtor + sizeof(kDtor));
+    g_rdbGet = rdbGet;
+    g_getGeomNode = getNode;
+    g_removeNode = remove;
+    g_forceRelocation = reloc;
+}
+
+BYTE* FindNode(const char* map, const char* name) {
+    if (!g_getGeomNode) return nullptr;
+    char full[128];
+    if (strchr(name, '.')) strncpy_s(full, name, _TRUNCATE);
+    else snprintf(full, sizeof(full), "%s.%s", map, name);
+    BYTE* db = g_rdbGet();
+    if (!db) return nullptr;
+    NameCRC key = {NameCrc(full), 0};
+    BYTE* node = g_getGeomNode(db, nullptr, &key, nullptr);
+    if (!node || At<DWORD>(node, 0) != g_vtGeomNode || At<DWORD>(node, GN_Crc) != key.crc) return nullptr;
+    return node;
+}
+
+void HideNode(BYTE* node, const char* name) {
+    BYTE* grid = At<BYTE*>(node, GN_Grid);
+    if (!grid) {
+        Log("  %s: mesh already hidden", name);
+        return;
+    }
+    g_removeNode(grid, nullptr, node);
+    Log("  %s: mesh hidden", name);
+}
+
+void MoveNode(BYTE* node, const float* d, const char* name) {
+    float* l = reinterpret_cast<float*>(node + GN_Origin);
+    if (!At<BYTE*>(node, GN_Grid)) {
+        Log("  %s: mesh hidden, not moved", name);
+        return;
+    }
+    if (AlreadyMoved(node, l)) {
+        Log("  %s: mesh already moved", name);
+        return;
+    }
+    float from[3] = {l[0], l[1], l[2]};
+    for (int i = 0; i < 3; ++i) l[i] += d[i];
+    g_forceRelocation(node, nullptr);
+    Remember(node, l);
+    Log("  %s: mesh (%.0f %.0f %.0f) -> (%.0f %.0f %.0f)", name, from[0], from[1], from[2], l[0], l[1], l[2]);
 }
 
 void DoSilence(BYTE* a, const char* name) {
@@ -393,21 +521,27 @@ void ApplyFixes(BYTE* li) {
         if (_stricmp(f.map, map) || !(f.modes & (1u << mode))) continue;
         Log(" %s", kActionName[f.action]);
         for (int k = 0; k < f.n; ++k) {
-            BYTE* a = Find(outer, f.names[k]);
-            if (!a || At<BYTE*>(a, OBJ_Outer) != outer) {
-                Log("  %s: not found", f.names[k]);
-                continue;
-            }
+            const char* name = f.names[k];
+            BYTE* a = Find(outer, name);
+            if (a && At<BYTE*>(a, OBJ_Outer) != outer) a = nullptr;
             __try {
+                if (!a) {
+                    BYTE* node = f.action == A_Hide || f.action == A_Move ? FindNode(map, name) : nullptr;
+                    if (!node) Log("  %s: not found", name);
+                    else if (f.action == A_Hide) HideNode(node, name);
+                    else MoveNode(node, f.d, name);
+                    continue;
+                }
                 switch (f.action) {
-                    case A_Silence: DoSilence(a, f.names[k]); break;
-                    case A_Move: DoMove(a, f.d, f.names[k]); break;
-                    case A_Disable: DoDisable(a, mode, f.names[k]); break;
-                    case A_Block: DoBlock(a, f.names[k]); break;
+                    case A_Silence: DoSilence(a, name); break;
+                    case A_Move: DoMove(a, f.d, name); break;
+                    case A_Disable: DoDisable(a, mode, name); break;
+                    case A_Block: DoBlock(a, name); break;
+                    case A_Hide: DoHide(a, name); break;
                     default: break;
                 }
             } __except (EXCEPTION_EXECUTE_HANDLER) {
-                Log("  %s: exception, skipped", f.names[k]);
+                Log("  %s: exception, skipped", name);
             }
         }
     }
@@ -443,6 +577,7 @@ bool Install() {
         }
     }
     if (!ok) return false;
+    FindEngine();
     DWORD cur = *reinterpret_cast<DWORD*>(VT_LevelInfo + SLOT_ApplyMode);
     if (cur != FN_ApplyMode) Log("LevelInfo +0x554 already hooked (%08lX); chaining", cur);
     g_origApplyMode = reinterpret_cast<ApplyModeFn>(cur);
