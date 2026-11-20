@@ -13,7 +13,6 @@ da=BANERETTELSER
 ru=ФИКСЫ УРОВНЕЙ
 uk=ВИПРАВЛЕННЯ РІВНІВ
 zh=关卡修复
-ar=إصلاحات المستويات
 
 en=Fixes level bugs: Deniable Ops leftovers, doubled and floating meshes.
 fr=Corrige des bugs de niveaux : restes d'Opérations confidentielles, maillages doublés et flottants.
@@ -27,4 +26,3 @@ da=Retter banefejl: rester fra Deniable Ops, dobbelte og svævende modeller.
 ru=Исправляет ошибки уровней: остатки Deniable Ops, двойные и висящие в воздухе модели.
 uk=Виправляє баги рівнів: залишки Deniable Ops, подвоєні й завислі в повітрі моделі.
 zh=修复关卡错误：秘密行动残留物、重复与悬空的模型。
-ar=يصلح أخطاء المستويات: بقايا العمليات السرية والمجسمات المكررة والعائمة.
