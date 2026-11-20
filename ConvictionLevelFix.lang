@@ -2,7 +2,7 @@
 # One group per English text (en=...), then each language. check-ini lists what is missing.
 
 en=LEVEL FIXES
-fr=CORRECTIFS DE NIVEAUX
+fr=NIVEAUX CORRIGÉS
 it=CORREZIONI LIVELLI
 de=LEVEL-FIXES
 es=ARREGLOS DE NIVELES
