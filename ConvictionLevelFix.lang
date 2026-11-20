@@ -1,0 +1,30 @@
+# ConvictionLevelFix: the INI's ;@ text in every language the mod manager offers. UTF-8.
+# One group per English text (en=...), then each language. check-ini lists what is missing.
+
+en=LEVEL FIXES
+fr=CORRECTIFS DE NIVEAUX
+it=CORREZIONI LIVELLI
+de=LEVEL-FIXES
+es=ARREGLOS DE NIVELES
+nb=NIVÅFIKSER
+nl=LEVELFIXES
+sv=BANFIXAR
+da=BANERETTELSER
+ru=ИСПРАВЛЕНИЯ УРОВНЕЙ
+uk=ВИПРАВЛЕННЯ РІВНІВ
+zh=关卡修复
+ar=إصلاحات المستويات
+
+en=Fixes level bugs: Deniable Ops leftovers, doubled and floating meshes.
+fr=Corrige des bugs de niveaux : restes d'Opérations confidentielles, maillages doublés et flottants.
+it=Corregge bug dei livelli: residui di Operazioni segrete, modelli doppi e fluttuanti.
+de=Behebt Levelfehler: Reste der Nebenmissionen, doppelte und schwebende Meshes.
+es=Corrige errores de los niveles: restos de Operaciones Secretas y mallas duplicadas o flotantes.
+nb=Fikser feil i nivåer: rester fra Bestridelige operasjoner, doble og svevende modeller.
+nl=Verhelpt levelbugs: restanten van Geheime missies, dubbele en zwevende meshes.
+sv=Åtgärdar banbuggar: rester från Hemliga uppdrag, dubblerade och svävande modeller.
+da=Retter banefejl: rester fra Deniable Ops, dobbelte og svævende modeller.
+ru=Исправляет ошибки уровней: остатки Deniable Ops, двойные и висящие в воздухе модели.
+uk=Виправляє баги рівнів: залишки Deniable Ops, подвоєні й завислі в повітрі моделі.
+zh=修复关卡错误：秘密行动残留物、重复与悬空的模型。
+ar=يصلح أخطاء المستويات: بقايا العمليات السرية والمجسمات المكررة والعائمة.
