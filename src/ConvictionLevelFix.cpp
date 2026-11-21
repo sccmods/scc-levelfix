@@ -1,4 +1,5 @@
-// ConvictionLevelFix - Ultimate ASI Loader plugin for Splinter Cell: Conviction (PC, Conviction_game.exe 1.04).
+// ConvictionLevelFix - Ultimate ASI Loader plugin for Splinter Cell: Conviction (PC, Conviction_game.exe retail
+// 1.04 and the Ubisoft Connect 2015 build; addresses in comments are retail).
 //
 // Fixes level bugs, mostly in the Deniable Ops modes (Hunter, Last Stand, Face-Off, Infiltration). The
 // fixes are a per-map list in the INI ([<MapName>] sections), applied by actor name every time a map
@@ -53,22 +54,23 @@ using scc::CheckBytes;
 namespace {
 
 // ---------------------------------------------------------------------------------------------
-// Game addresses (Conviction_game.exe, image base 0x400000, no ASLR)
+// Game addresses (Conviction_game.exe, image base 0x400000, no ASLR): scc::VA(retail 1.04,
+// Ubisoft Connect 2015). 0 on any other build.
 // ---------------------------------------------------------------------------------------------
-constexpr DWORD VT_LevelInfo = 0x01000FB4;     // AEchelonLevelInfo
+const DWORD VT_LevelInfo = scc::VA(0x01000FB4, 0x01000FEC);     // AEchelonLevelInfo
 constexpr DWORD SLOT_ApplyMode = 0x554;
-constexpr DWORD FN_ApplyMode = 0x00594270;     // void __thiscall(levelInfo)
-constexpr DWORD FN_FindObject = 0x0044E286;    // UObject* __cdecl(UClass*, UObject* outer, const char*, int exact)
-constexpr DWORD FN_NameStr = 0x0045BBCC;       // const char* __thiscall(nameTable, int index)
-constexpr DWORD VA_NameTable = 0x014180B0;
-constexpr DWORD FN_GetEngine = 0x00792C63;     // UGameEngine* __cdecl()
-constexpr DWORD FN_SetLocation = 0x007E1252;   // __thiscall(actor, const FVector*, int)
-constexpr DWORD FN_ActorMoved = 0x0084B330;    // __cdecl(actor)
-constexpr DWORD G_NetSession = 0x0142DFC4;     // != 0: networked lockstep session
-constexpr DWORD FN_ActorDisable = 0x004CC86B;  // __thiscall(actor, 0)
-constexpr DWORD FN_SetCrossable = 0x0086CB0E;  // __thiscall(accessNode, int)
-constexpr DWORD VT_AccessNode = 0x010DD6E4;    // AEAccessNode
-constexpr DWORD FN_SetHide = 0x008ABB05;       // __stdcall(actor, int hide), ecx unused
+const DWORD FN_ApplyMode = scc::VA(0x00594270, 0x0059475B);     // void __thiscall(levelInfo)
+const DWORD FN_FindObject = scc::VA(0x0044E286, 0x0044EAE1);    // UObject* __cdecl(UClass*, UObject* outer, const char*, int exact)
+const DWORD FN_NameStr = scc::VA(0x0045BBCC, 0x0045C373);       // const char* __thiscall(nameTable, int index)
+const DWORD VA_NameTable = scc::VA(0x014180B0, 0x01419170);
+const DWORD FN_GetEngine = scc::VA(0x00792C63, 0x00792ECC);     // UGameEngine* __cdecl()
+const DWORD FN_SetLocation = scc::VA(0x007E1252, 0x007E16F6);   // __thiscall(actor, const FVector*, int)
+const DWORD FN_ActorMoved = scc::VA(0x0084B330, 0x0084B533);    // __cdecl(actor)
+const DWORD G_NetSession = scc::VA(0x0142DFC4, 0x0142F084);     // != 0: networked lockstep session
+const DWORD FN_ActorDisable = scc::VA(0x004CC86B, 0x004CCC37);  // __thiscall(actor, 0)
+const DWORD FN_SetCrossable = scc::VA(0x0086CB0E, 0x0086CDA4);  // __thiscall(accessNode, int)
+const DWORD VT_AccessNode = scc::VA(0x010DD6E4, 0x010DD77C);    // AEAccessNode
+const DWORD FN_SetHide = scc::VA(0x008ABB05, 0x008ABF2C);       // __stdcall(actor, int hide), ecx unused
 
 constexpr DWORD OBJ_Outer = 0x18;
 constexpr DWORD OBJ_Name = 0x20;
@@ -88,48 +90,71 @@ constexpr DWORD VSLOT_Moved = 0xE0;            // actor, after a location change
 constexpr DWORD VSLOT_PhysTeleport = 0xBC;     // physics object, (1)
 constexpr DWORD VSLOT_StopSound = 0x74;        // audio, (actor, sound, float fade, 0)
 
+// Expected bytes at each address. ubi / ubiHex: the Ubisoft Connect address, and its bytes where they
+// differ from retail (call targets, globals; null = the same bytes).
 struct Sig {
-    DWORD va;
+    DWORD va, ubi;
     const char* hex;
+    const char* ubiHex;
     const char* what;
 };
 
 const Sig kSigs[] = {
-    {FN_ApplyMode, "53 55 56 57 8B F1 8B 86 FC 07 00 00 33 ED 3B C5 6A 06 5B 74 25 0F B6 98 FC 03 00 00 8D BE 2C 10 00 00",
+    {0x00594270, 0x0059475B,
+     "53 55 56 57 8B F1 8B 86 FC 07 00 00 33 ED 3B C5 6A 06 5B 74 25 0F B6 98 FC 03 00 00 8D BE 2C 10 00 00", nullptr,
      "LevelInfo apply game mode (+0x7FC game info, +0x3FC mode)"},
-    {0x005942AA, "E8 B4 E9 1F 00 8B 10 8B C8 FF 92 C0 01 00 00 50 53 E8 69 49 23 00", "SetCurrentGameMode call"},
-    {FN_FindObject, "55 8B EC 51 33 C0 83 7D 0C FF 57 0F 94 C0", "StaticFindObject"},
-    {FN_NameStr, "55 8B EC 56 8B F1 EB 08 6A 00 FF 15 2C 93 F2 00", "FName -> string"},
-    {0x0045BBE7, "A1 7C 80 41 01", "GNames"},
-    {FN_GetEngine, "83 3D 78 21 3A 01 00 75 09 A1 70 23", "GetEngine"},
-    {FN_SetLocation, "53 56 8B 74 24 0C 57 6A 01 FF 74 24", "Actor SetLocation"},
-    {FN_ActorMoved, "8B 44 24 04 FF B0 60 03 00 00 E8 59", "actor moved (zone update)"},
-    {0x008AC00E,
+    {0x005942AA, 0x00594795, "E8 B4 E9 1F 00 8B 10 8B C8 FF 92 C0 01 00 00 50 53 E8 69 49 23 00",
+     "E8 32 E7 1F 00 8B 10 8B C8 FF 92 C0 01 00 00 50 53 E8 60 48 23 00", "SetCurrentGameMode call"},
+    // Ubisoft: a near copy follows at 0x44EB44 (one more argument): the longer pattern tells them apart.
+    {0x0044E286, 0x0044EAE1, "55 8B EC 51 33 C0 83 7D 0C FF 57 0F 94 C0",
+     "55 8B EC 51 33 C0 83 7D 0C FF 57 0F 94 C0 6A 00 6A 00 8B F8 F7 D8 1B C0 F7 D0 23 45 0C 89 45 FC 8D 45 10 50 "
+     "8D 45 FC 50 E8 ?? ?? ?? ?? 83 C4 10 85 C0 75 04 33 C0 EB 28",
+     "StaticFindObject"},
+    {0x0045BBCC, 0x0045C373, "55 8B EC 56 8B F1 EB 08 6A 00 FF 15 2C 93 F2 00", nullptr, "FName -> string"},
+    {0x0045BBE7, 0x0045C38E, "A1 7C 80 41 01", "A1 3C 91 41 01", "GNames"},
+    {0x00792C63, 0x00792ECC, "83 3D 78 21 3A 01 00 75 09 A1 70 23", "83 3D 38 32 3A 01 00 75 09 A1 2C 34", "GetEngine"},
+    {0x007E1252, 0x007E16F6, "53 56 8B 74 24 0C 57 6A 01 FF 74 24", nullptr, "Actor SetLocation"},
+    {0x0084B330, 0x0084B533, "8B 44 24 04 FF B0 60 03 00 00 E8 59", "8B 44 24 04 FF B0 60 03 00 00 E8 B2",
+     "actor moved (zone update)"},
+    {0x008AC00E, 0x008AC435,
      "6A 00 8D 46 3C 50 E8 39 52 F3 FF 8B 4E 38 8B 01 FF 90 E0 00 00 00 FF 76 38 E8 04 F3 F9 FF 8B 46 38 83 B8 9C 02 "
      "00 00 00 59 74 10 8B 88 9C 02 00 00 8B 01 6A 01 FF 90 BC 00 00 00",
+     "6A 00 8D 46 3C 50 E8 B6 52 F3 FF 8B 4E 38 8B 01 FF 90 E0 00 00 00 FF 76 38 E8 E0 F0 F9 FF 8B 46 38 83 B8 9C 02 "
+     "00 00 00 59 74 10 8B 88 9C 02 00 00 8B 01 6A 01 FF 90 BC 00 00 00",
      "USEQJobSetLocation: SetLocation, vfunc +0xE0, moved, physics +0x29C vfunc +0xBC(1)"},
-    {0x008ACF8C, "E8 D2 5C EE FF D9 46 40 8B 40 48 8B 10 6A 00 51 D9 1C 24 FF 76 3C 8B C8 FF 76 38 FF 52 74",
+    {0x008ACF8C, 0x008AD3A0, "E8 D2 5C EE FF D9 46 40 8B 40 48 8B 10 6A 00 51 D9 1C 24 FF 76 3C 8B C8 FF 76 38 FF 52 74",
+     "E8 27 5B EE FF D9 46 40 8B 40 48 8B 10 6A 00 51 D9 1C 24 FF 76 3C 8B C8 FF 76 38 FF 52 74",
      "USEQJobStopSound: engine +0x48 audio, vfunc +0x74"},
-    {0x004CD13A,
+    {0x004CD13A, 0x004CD506,
      "56 8B F1 E8 F3 55 0C 00 66 F7 80 0C 07 00 00 00 80 74 23 FF 74 24 08 8D 8E 40 01 00 00 E8 9A 36 31 00 85 C0 6A "
      "00 8B CE 74 07 E8 BD FE FF FF EB 05 E8 FB F6 FF FF",
+     "56 8B F1 E8 9B 57 0C 00 66 F7 80 0C 07 00 00 00 80 74 23 FF 74 24 08 8D 8E 40 01 00 00 E8 72 37 31 00 85 C0 6A "
+     "00 8B CE 74 07 E8 BD FE FF FF EB 05 E8 FB F6 FF FF",
      "actor mode check: Availability +0x140, enable / disable (0x4CC86B)"},
-    {0x007E07F6,
+    {0x007E07F6, 0x007E0C9A,
      "0F B6 44 24 04 83 E8 00 74 36 48 74 2C 48 74 22 48 74 18 48 74 0E 48 74 05 33 C0 40 EB 27 8B 01 D1 E8 EB 1E 8B "
      "01 C1 E8 05 EB 17 8B 01 C1 E8 02 EB 10 8B 01 C1 E8 04 EB 09 8B 01 C1 E8 03 EB 02 8B 01 83 E0 01",
-     "Availability bit per mode"},
-    {FN_ActorDisable, "55 8B EC 51 51 53 57 33 DB 8B F9 39 5F 30", "actor disable"},
-    {0x004CC8EE, "83 A7 A8 00 00 00 FD", "actor disable: clears +0xA8 bit 2"},
-    {FN_SetCrossable, "55 8B EC 83 EC 10 53 56 57 33 FF 39 7D 08 8B F1 74 12", "AccessNode SetCrossable"},
-    {0x0086CB35, "8B 86 F8 03 00 00 83 E0 01", "AccessNode m_bCrossable +0x3F8"},
-    {0x0085C7DB, "8B 4E 38 85 C9 74 0C 8B 46 3C 83 E0 01 50 E8 20 03 01 00", "USEQJobSetCrossable -> SetCrossable"},
-    {FN_SetHide, "55 8B EC 56 8B 75 08 57 33 FF 39 3D 78 21 3A 01 75 7C", "SetHide step"},
-    {0x008ABB93,
+     nullptr, "Availability bit per mode"},
+    {0x004CC86B, 0x004CCC37, "55 8B EC 51 51 53 57 33 DB 8B F9 39 5F 30", nullptr, "actor disable"},
+    {0x004CC8EE, 0x004CCCBA, "83 A7 A8 00 00 00 FD", nullptr, "actor disable: clears +0xA8 bit 2"},
+    {0x0086CB0E, 0x0086CDA4, "55 8B EC 83 EC 10 53 56 57 33 FF 39 7D 08 8B F1 74 12", nullptr, "AccessNode SetCrossable"},
+    {0x0086CB35, 0x0086CDCB, "8B 86 F8 03 00 00 83 E0 01", nullptr, "AccessNode m_bCrossable +0x3F8"},
+    {0x0085C7DB, 0x0085CA60, "8B 4E 38 85 C9 74 0C 8B 46 3C 83 E0 01 50 E8 20 03 01 00",
+     "8B 4E 38 85 C9 74 0C 8B 46 3C 83 E0 01 50 E8 31 03 01 00", "USEQJobSetCrossable -> SetCrossable"},
+    {0x008ABB05, 0x008ABF2C, "55 8B EC 56 8B 75 08 57 33 FF 39 3D 78 21 3A 01 75 7C",
+     "55 8B EC 56 8B 75 08 57 33 FF 39 3D 38 32 3A 01 75 7C", "SetHide step"},
+    {0x008ABB93, 0x008ABFBA,
      "33 FF 39 7D 0C 74 28 F6 46 5C 20 74 16 F7 46 60 00 00 40 00 75 0D FF 75 0C 8B 06 8B CE FF 90 0C 01 00 00 8B 06 "
      "8B CE FF 90 A8 02 00 00",
-     "SetHide: vfunc +0x2A8 hide"},
-    {0x008ABCB0, "51 50 8B CE E8 4C FE FF FF", "USEQJobSetHide -> SetHide step"},
+     nullptr, "SetHide: vfunc +0x2A8 hide"},
+    {0x008ABCB0, 0x008AC0D7, "51 50 8B CE E8 4C FE FF FF", nullptr, "USEQJobSetHide -> SetHide step"},
 };
+
+// The running build's address and bytes of a signature.
+DWORD SigVA(const Sig& s) { return scc::VA(s.va, s.ubi); }
+const char* SigHex(const Sig& s) {
+    return scc::GameBuild() == scc::BUILD_UBI2015 && s.ubiHex ? s.ubiHex : s.hex;
+}
 
 // Availability bit of each game mode (0x7E07F6).
 constexpr int kAvailBit[6] = {0, 3, 4, 2, 5, 1};
@@ -587,10 +612,14 @@ bool Install() {
         Log("Unexpected image base; disabled");
         return false;
     }
+    if (scc::GameBuild() == scc::BUILD_UNKNOWN) {
+        Log("Conviction_game.exe build not known (neither retail 1.04 nor Ubisoft Connect 2015); disabled");
+        return false;
+    }
     bool ok = true;
     for (const Sig& s : kSigs) {
-        if (!CheckBytes(s.va, s.hex)) {
-            Log("Signature mismatch at %08lX (%s)", s.va, s.what);
+        if (!CheckBytes(SigVA(s), SigHex(s))) {
+            Log("Signature mismatch at %08lX (%s)", SigVA(s), s.what);
             ok = false;
         }
     }
@@ -618,7 +647,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
     g_cfg.log = GetPrivateProfileIntA("MAIN", "Log", 1, g_ini) != 0;
     if (g_cfg.log) g_log = OpenLog(g_dir, "ConvictionLevelFix");
     LoadConfig();
-    Log("ConvictionLevelFix loaded: %d fixes", g_cfg.nFixes);
+    Log("ConvictionLevelFix loaded: %d fixes (game build: %s)", g_cfg.nFixes, scc::BuildName(scc::GameBuild()));
     if (Install())
         Log("Hook installed");
     else
