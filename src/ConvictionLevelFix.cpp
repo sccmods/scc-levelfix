@@ -153,7 +153,7 @@ const Sig kSigs[] = {
 // The running build's address and bytes of a signature.
 DWORD SigVA(const Sig& s) { return scc::VA(s.va, s.ubi); }
 const char* SigHex(const Sig& s) {
-    return scc::GameBuild() == scc::BUILD_UBI2015 && s.ubiHex ? s.ubiHex : s.hex;
+    return scc::UbiLayout() && s.ubiHex ? s.ubiHex : s.hex;
 }
 
 // Availability bit of each game mode (0x7E07F6).
